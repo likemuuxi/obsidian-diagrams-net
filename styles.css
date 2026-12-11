@@ -355,6 +355,7 @@
     font-size: var(--font-ui-small);
     word-break: break-word;
     white-space: pre-wrap;
+    user-select: text;
 }
 
 .diagrams-ai-msg.user {
@@ -376,8 +377,28 @@
 }
 
 .diagrams-ai-msg.status.err {
-    color: var(--text-error, #e53935);
-    background-color: var(--background-modifier-error);
+    /* 白字红底：个别主题把 --background-modifier-error 定义成实心红，红字叠红底就"看不见字" */
+    color: #fff;
+    background-color: var(--text-error, #e53935);
+}
+
+/* AI 流式进行中：状态行与思考折叠块 summary 末尾的脉动圆点 */
+.diagrams-ai-msg.status.streaming::after,
+.diagrams-ai-reasoning.is-streaming > summary::after {
+    content: '';
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    margin-left: 6px;
+    border-radius: 50%;
+    background: var(--text-accent, #7c4dff);
+    vertical-align: 1px;
+    animation: diagrams-ai-pulse 1s ease-in-out infinite;
+}
+
+@keyframes diagrams-ai-pulse {
+    0%, 100% { opacity: 0.25; transform: scale(0.8); }
+    50% { opacity: 1; transform: scale(1.15); }
 }
 
 /* 成功状态消息内的操作按钮行（撤销 / 重新生成） */
@@ -540,4 +561,11 @@
 .diagrams-ai-send:disabled {
     opacity: 0.5;
     cursor: not-allowed;
+}
+
+/* 生成中：发送键切换为停止键（取消在途请求） */
+.diagrams-ai-send.is-stopping,
+.diagrams-ai-send.is-stopping:hover:not(:disabled) {
+    background-color: var(--text-muted);
+    color: var(--text-on-accent);
 }

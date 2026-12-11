@@ -326,7 +326,7 @@ export default class DiagramsNet extends Plugin {
 		if (editor && editor.somethingSelected()) {
 			text = editor.getSelection();
 		} else if (view.file) {
-			text = await this.vault.cachedRead(view.file);
+			text = await this.vault.read(view.file);
 		}
 		text = text.trim();
 		if (!text) {

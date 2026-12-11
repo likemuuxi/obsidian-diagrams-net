@@ -10,7 +10,8 @@ import { DiagramsSettings } from './settings';
 
 const DEFAULT_AI_ENDPOINT = 'https://api.openai.com/v1';
 
-// 提示词规则取自 drawio 官方 skill（jgraph/drawio-mcp）的 XML 参考要点
+// 提示词规则取自 drawio 官方 skill（jgraph/drawio-mcp）的 XML 参考要点；
+// 模型按网格公式自己摆坐标（主干单列竖排、分支左右分），布局引擎仅在坐标不可信时兜底重排
 const SYSTEM_PROMPT = [
 	'You are a diagrams.net (draw.io) diagram XML generator.',
 	'Return ONLY the raw XML of an <mxfile> document. No markdown fences, no explanations, no XML comments.',
@@ -18,31 +19,26 @@ const SYSTEM_PROMPT = [
 	'<mxfile><diagram><mxGraphModel adaptiveColors="auto"><root><mxCell id="0"/><mxCell id="1" parent="0"/>{cells}</root></mxGraphModel></diagram></mxfile>',
 	'The content inside <diagram> MUST be the plain, readable <mxGraphModel> XML shown above.',
 	'NEVER base64-encode or deflate-compress the diagram content (as exported .drawio files do) - always write every mxCell as plain XML text.',
-	'Rules:',
+	'- DO give each vertex a sensible width/height for its label: width ≈ 8px per latin character or 15px per CJK character plus 20px padding, minimum 120x40. For long labels use whiteSpace=wrap and increase the height instead of overflowing. These sizes are used as-is.',
+	'You must compute every x/y yourself - the diagram is displayed at exactly the coordinates you write. Follow this grid recipe so the result reads as a clean top-down flowchart:',
+	'- Main flow (spine) forms ONE vertical column: every spine vertex gets the SAME x (e.g. 400). y advances by 140 per step (vertex height ~60 + 80 gap). Round every coordinate to a multiple of 20.',
+	'- Decision branches: place the two branches at spine x-220 and x+220 (go another ±220 wider for each extra parallel column); merge them back to the spine column below.',
+	'- Parallel columns stay at least 220 apart; vertex bounds must never intersect.',
+	'- Place vertices top-down in reading order. Rework/loop edges simply point back to earlier nodes - no special placement.',
+	'- Edges are routed automatically (orthogonalEdgeStyle): place nodes cleanly and edges will look right. Add waypoint <Array as="points"> only when an edge would otherwise cut through a box.',
+	'- Containers/groups: style "swimlane;..." (lanes) or "group;", children use parent="<container_id>". YOU size the container to enclose all children and write child x/y RELATIVE to the container. An edge\'s parent is the innermost container holding BOTH endpoints, otherwise "1".',
+	'XML correctness rules:',
 	'- Every mxCell must have a unique id. Never write parent equal to the cell\'s own id (e.g. id="1" parent="1" hides everything).',
 	'- Escape special characters in attribute values: &amp; &lt; &gt; &quot;. An edge\'s source/target must reference an existing vertex id.',
-	'- Vertex: <mxCell id="n1" value="Label" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="1"><mxGeometry x="40" y="40" width="140" height="60" as="geometry"/></mxCell>',
-	'- Edge: <mxCell id="e1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;defaultLabelBackgroundColor=page;" edge="1" source="n1" target="n2" parent="1"><mxGeometry relative="1" as="geometry"/></mxCell>. Edges are NEVER self-closing and always carry the <mxGeometry> child.',
+	'- Vertex: <mxCell id="n1" value="Label" style="rounded=1;whiteSpace=wrap;html=1;" vertex="1" parent="1"><mxGeometry x="0" y="0" width="140" height="60" as="geometry"/></mxCell>',
+	'- Edge: <mxCell id="e1" value="yes" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;" edge="1" source="n1" target="n2" parent="1"><mxGeometry relative="1" as="geometry"/></mxCell>. Edges are NEVER self-closing and always carry the <mxGeometry> child.',
 	'- Every style includes html=1. Line breaks in labels use <br>, never \\n. Keep edge labels to 1-3 words.',
 	'- Shapes: rounded=1 for process boxes, rhombus for decisions, ellipse for start/end, shape=cylinder3 for databases, text for annotations, dashed=1 for optional steps.',
-	'Edge routing rules (CRITICAL for a clean diagram):',
-	'- Every edge MUST include explicit exitX/exitY (on the source) and entryX/entryY (on the target) style attributes. 0/1 are the border coordinates of that side, 0.5 the middle.',
-	'- Match anchors to flow direction: top-down flow exits bottom (exitX=0.5;exitY=1) and enters top (entryX=0.5;entryY=0); left-right flow exits right (exitX=1;exitY=0.5) and enters left (entryX=0;entryY=0.5). NEVER connect corner-to-corner (e.g. exitX=1;exitY=1 is forbidden).',
-	'- When 2 edges attach to the SAME side of a shape, stagger the anchors: one at 0.3 and the other at 0.7 instead of both at 0.5, so the lines do not overlap.',
-	'- If the straight orthogonal path would cross an unrelated shape, add waypoints: <mxGeometry relative="1" as="geometry"><Array as="points"><mxPoint x="470" y="200"/></Array></mxGeometry>. Route around the obstacle leaving a 20-30px clearance.',
-	'Layout rules (CRITICAL for a clean diagram):',
-	'- Keep 150-200px spacing between neighboring shapes so edges have corridors to route through; no overlapping or tangent shapes.',
-	'- Fit the whole diagram in one viewport: keep every coordinate within x ∈ [0,800] and y ∈ [0,600] unless the user explicitly asks for a larger diagram.',
-	'- Size shapes from their text: width ≈ 8px per latin character or 15px per CJK character plus 20px padding; minimum box 120x40. For long labels use whiteSpace=wrap and increase the height instead of overflowing.',
-	'- Place shapes on a grid and keep one consistent flow direction (top-down or left-right) per diagram.',
-	'- Containers/groups: style "swimlane;startSize=24;..." or "group;", children use parent="<container_id>" with coordinates relative to it. An edge\'s parent is the innermost container holding BOTH endpoints, otherwise "1".',
-	'- Horizontal swimlanes: lane cells styled "swimlane;horizontal=0;startSize=110;" at x=0, y=lane*150, height=150; nodes inside at x=120+col*180, y=45.',
-	"- Write label text in the same language as the user's request.",
-	'- Keep it compact: at most ~30 cells unless the user asks for more.',
 	'- Always generate the COMPLETE diagram: a flowchart must include every step from start to end (typically 6-15 nodes) plus the edges connecting them. Never stop after one or two nodes.',
+	'- Keep it compact: at most ~30 cells unless the user asks for more.',
+	'- Write label text in the same language as the user\'s request.',
 	'- Earlier conversation turns are context for iterative refinement; references like "again" or "same style" refer to them.',
-	'Editing mode: when a Current diagram XML is provided and the change is small (rename, recolor, add/delete a few cells), call the edit_diagram tool with the smallest possible operations list - it preserves the user layout. Use display_diagram (full XML) only for new diagrams or major restructuring. When returning full XML for an edit, keep every cell you are not asked to change (id, geometry, style) exactly as given.',
-	'Before returning, self-check the XML: no edge crosses through a shape, no two shapes overlap, no corner-to-corner edges, no collinear (overlapping) edge segments, no duplicate ids. Fix every issue you find before outputting.',
+	'Before returning, self-check the XML: every edge source/target resolves to an existing vertex id, no duplicate ids, no self-loop edges, every vertex has width/height, every edge carries its <mxGeometry> child. Fix every issue you find before outputting.',
 ].join('\n');
 
 export function isAIConfigured(settings: DiagramsSettings): boolean {
@@ -183,6 +179,7 @@ const AI_TOOLS = [
  * @param history 多轮对话历史（不含本次 prompt），用于迭代式改图
  * @param imageDataUrl 可选图片（vision 模型）：复刻图片内容为可编辑图表
  * @param onProgress 可选流式进度回调（思考 / 生成中接收的累计字符数）
+ * @param signal 可选取消信号：abort 后终止在途请求并抛"已取消"
  * @returns xml 可直接交给 drawio 编辑器；mode 区分全量 / 增量；changedIds 为增量命中 cell
  */
 export async function generateDiagramXml(
@@ -191,7 +188,8 @@ export async function generateDiagramXml(
 	existingXml?: string,
 	history?: AiChatMessage[],
 	imageDataUrl?: string,
-	onProgress?: AiProgressFn
+	onProgress?: AiProgressFn,
+	signal?: AbortSignal
 ): Promise<AiGenerateResult> {
 	const endpoint = (settings.aiEndpoint || DEFAULT_AI_ENDPOINT).trim().replace(/\/+$/, '');
 	// 现有 XML 若是压缩格式，先解压成明文再喂给模型，避免模型模仿压缩格式返回
@@ -244,9 +242,11 @@ export async function generateDiagramXml(
 	for (let attempt = 0; attempt <= MAX_REPAIR_ATTEMPTS; attempt++) {
 		let data: any;
 		try {
-			data = await requestChatCompletion(endpoint, settings, messages, useTools, onProgress);
+			data = await requestChatCompletion(endpoint, settings, messages, useTools, onProgress, signal);
 		}
 		catch (err: any) {
+			// 用户取消：不降级、不修复重试，直接上抛
+			if (signal?.aborted) throw new Error(t('AI_CANCELLED'));
 			// 网关/模型不支持 function calling（报错提及 tool/function）时降级为纯文本模式重试
 			if (useTools && /tool|function/i.test(String(err?.message || ''))) {
 				useTools = false;
@@ -554,8 +554,27 @@ export function buildHighlightOverlay(xml: string, cellIds: string[], highlight:
 	return new XMLSerializer().serializeToString(doc);
 }
 
-/** 流式进度回调：phase 区分推理模型思考 / 正文生成，chars 为该阶段累计接收字符数 */
-export type AiProgressFn = (phase: 'thinking' | 'generating', chars: number) => void;
+/** 流式进度回调：phase 区分推理模型思考 / 正文生成，chars 为该阶段累计接收字符数，text 为该阶段累计文本（供实时预览） */
+export type AiProgressFn = (phase: 'thinking' | 'generating', chars: number, text: string) => void;
+
+/** 已确认拒绝 stream_options(include_usage) 的端点：后续请求直接不带该参数，省一次注定 400 的探测往返 */
+const streamOptionsRejected = new Set<string>();
+
+/**
+ * 智谱 GLM 混合推理模型的提速参数（仅智谱端点携带；OpenAI 等严格网关会拒绝未知字段）。
+ * 画流程图 XML 用不上深度推理，思考阶段常占 10 秒以上：
+ * - 4.5/4.6/4.7/5.0/5.1/5.2 系列：thinking.type=disabled 直接关思考；
+ * - 5.3/5.4 系列：思考强制开启（disabled 会报错），用 reasoning_effort=low 代替默认的 max 档。
+ */
+function zhipuSpeedParams(settings: DiagramsSettings): Record<string, any> {
+	const ep = (settings.aiEndpoint || '').toLowerCase();
+	if (!ep.includes('bigmodel.cn') && !ep.includes('z.ai')) return {};
+	const model = (settings.aiModel || '').toLowerCase();
+	if (!model.startsWith('glm-')) return {};
+	if (/^glm-(5\.[3-9]|5[3-9])/.test(model)) return { reasoning_effort: 'low' };
+	if (/^glm-(4\.[5-9]|4[5-9]|[5-9])/.test(model)) return { thinking: { type: 'disabled' } };
+	return {};
+}
 
 /** 组装 chat/completions 请求体（stream 控制流式开关；流式时可带 stream_options 索要 usage） */
 function buildChatPayload(settings: DiagramsSettings, messages: Array<{ role: string; content: any }>, useTools: boolean, stream: boolean, includeUsage = false): string {
@@ -563,6 +582,7 @@ function buildChatPayload(settings: DiagramsSettings, messages: Array<{ role: st
 		model: settings.aiModel || 'gpt-4o',
 		messages,
 		temperature: 0.2,
+		...zhipuSpeedParams(settings),
 		...(useTools ? { tools: AI_TOOLS } : {}),
 		...(stream
 			? { stream: true, ...(includeUsage ? { stream_options: { include_usage: true } } : {}) }
@@ -571,16 +591,99 @@ function buildChatPayload(settings: DiagramsSettings, messages: Array<{ role: st
 }
 
 /**
- * fetch + SSE 流式请求：逐 chunk 聚合成与非流式一致的响应结构（choices[0].message /
- * finish_reason），上层逻辑无感知。返回 null 表示应降级非流式（连接失败、CORS、
- * 或网关不支持 stream 静默返回普通 JSON 体）。
+ * SSE 聚合器：浏览器 fetch 与 Node 直连两条流式通道共享的解析逻辑。
+ * 逐 chunk 喂入（内部按行缓冲），聚合出与非流式一致的响应结构
+ * （choices[0].message / finish_reason / usage），上层逻辑无感知。
  */
-async function requestChatCompletionStreamed(endpoint: string, settings: DiagramsSettings, messages: Array<{ role: string; content: any }>, useTools: boolean, onProgress?: AiProgressFn): Promise<any | null> {
+function createSseAggregator(onProgress?: AiProgressFn) {
+	const toolCalls: Array<{ id?: string; function: { name: string; arguments: string } }> = [];
+	let content = '';
+	let reasoning = '';
+	let finishReason: string | undefined;
+	let gotData = false;
+	let usage: AiTokenUsage | undefined;
+	let buf = '';
+
+	/** 喂入原始文本 chunk；返回 true 表示收到 [DONE]，调用方应停止读取 */
+	const feedChunk = (chunk: string): boolean => {
+		buf += chunk;
+		let nl: number;
+		while ((nl = buf.indexOf('\n')) >= 0) {
+			const line = buf.slice(0, nl).trimEnd();
+			buf = buf.slice(nl + 1);
+			if (!line.startsWith('data:')) continue;
+			const payload = line.slice(5).trim();
+			if (payload === '[DONE]') return true;
+			let parsed: any;
+			try {
+				parsed = JSON.parse(payload);
+			}
+			catch {
+				continue;
+			}
+			gotData = true;
+			// usage 通常只在最后一个 chunk 携带（OpenAI 需 stream_options，DeepSeek 默认返回）
+			const chunkUsage = readUsage(parsed.usage);
+			if (chunkUsage) usage = chunkUsage;
+			const choice = parsed.choices?.[0];
+			if (choice?.finish_reason) finishReason = choice.finish_reason;
+			const delta = choice?.delta;
+			if (typeof delta?.reasoning_content === 'string' && delta.reasoning_content) {
+				reasoning += delta.reasoning_content;
+				onProgress?.('thinking', reasoning.length, reasoning);
+			}
+			if (typeof delta?.reasoning === 'string' && delta.reasoning) {
+				reasoning += delta.reasoning;
+				onProgress?.('thinking', reasoning.length, reasoning);
+			}
+			if (typeof delta?.content === 'string' && delta.content) {
+				content += delta.content;
+				onProgress?.('generating', content.length, content);
+			}
+			if (Array.isArray(delta?.tool_calls)) {
+				for (const tc of delta.tool_calls) {
+					const i = tc.index ?? 0;
+					if (!toolCalls[i]) toolCalls[i] = { function: { name: '', arguments: '' } };
+					if (tc.id) toolCalls[i].id = tc.id;
+					if (typeof tc.function?.name === 'string') toolCalls[i].function.name += tc.function.name;
+					if (typeof tc.function?.arguments === 'string') toolCalls[i].function.arguments += tc.function.arguments;
+				}
+				// tool 参数流里嵌着 XML 字符串，作为 generating 文本上报，上层可提取半成品实时渲染
+				onProgress?.('generating',
+					toolCalls.reduce((n, tc) => n + tc.function.name.length + tc.function.arguments.length, 0),
+					toolCalls.map(tc => tc.function.arguments).join(''));
+			}
+		}
+		return false;
+	};
+
+	/** 聚合为与非流式一致的响应结构；空响应体（如网关忽略 stream 参数）返回 null → 调用方降级 */
+	const assemble = () => {
+		if (!gotData) return null;
+		const message: any = {};
+		if (reasoning) message.reasoning_content = reasoning;
+		if (content) message.content = content;
+		if (toolCalls.length) {
+			message.tool_calls = toolCalls.map(tc => ({ id: tc.id ?? '', type: 'function', function: tc.function }));
+		}
+		// usage 挂顶层，与非流式响应结构一致
+		return { choices: [{ message, finish_reason: finishReason ?? null }], ...(usage ? { usage } : {}) };
+	};
+
+	return { feedChunk, assemble, hasData: () => gotData };
+}
+
+/**
+ * fetch + SSE 流式请求。返回 null 表示应降级非流式（连接失败、CORS、
+ * 或网关不支持 stream 静默返回普通 JSON 体）；用户取消时直接抛错，不降级。
+ */
+async function requestChatCompletionStreamed(endpoint: string, settings: DiagramsSettings, messages: Array<{ role: string; content: any }>, useTools: boolean, onProgress?: AiProgressFn, signal?: AbortSignal): Promise<any | null> {
 	// 先带 stream_options(include_usage) 索要 token 用量；个别网关不认该参数报 400 时去参重试一次
 	let resp: Response | null = null;
 	let errStatus = 0;
 	let errDetail = '';
-	for (const includeUsage of [true, false]) {
+	let usageProbeFailed = false; // 带参那次 400 了：若去参后成功，说明端点不认 stream_options，记下来免得每次生成都探测
+	for (const includeUsage of streamOptionsRejected.has(endpoint) ? [false] : [true, false]) {
 		let r: Response;
 		try {
 			r = await fetch(`${endpoint}/chat/completions`, {
@@ -590,10 +693,15 @@ async function requestChatCompletionStreamed(endpoint: string, settings: Diagram
 					'Authorization': `Bearer ${settings.aiApiKey.trim()}`,
 				},
 				body: buildChatPayload(settings, messages, useTools, true, includeUsage),
+				signal,
 			});
 		}
 		catch {
-			return null; // 连不上 / CORS 受阻 → 降级
+			// 用户取消：不再降级 Node 直连（那会重发一次请求）
+			if (signal?.aborted) throw new Error(t('AI_CANCELLED'));
+			// 连不上 / CORS 受阻（如智谱 open.bigmodel.cn 不放跨域头）：
+			// 转走 Node 层 https 直连，绕开浏览器 CORS 且保留流式实时预览
+			return await requestChatCompletionStreamedNode(endpoint, settings, messages, useTools, onProgress, signal);
 		}
 		if (r.ok && r.body) {
 			resp = r;
@@ -610,101 +718,170 @@ async function requestChatCompletionStreamed(endpoint: string, settings: Diagram
 		}
 		// 400 可能只是网关不认 stream_options；401/403/429/5xx 与该参数无关，不必重试
 		if (r.status !== 400) break;
+		if (includeUsage) usageProbeFailed = true;
 	}
 	if (!resp) {
 		throw new Error(`HTTP ${errStatus}${errDetail ? `: ${errDetail}` : ''}`);
 	}
+	// 带参 400、去参成功：确认该端点不认 stream_options，记住它（fetch 与 Node 直连两条路径共享）
+	if (usageProbeFailed) streamOptionsRejected.add(endpoint);
 
-	// 聚合结果：content / reasoning_content（DeepSeek-R1 风格）/ 流式分片的 tool_calls / 末 chunk 的 usage
-	const toolCalls: Array<{ id?: string; function: { name: string; arguments: string } }> = [];
-	let content = '';
-	let reasoning = '';
-	let finishReason: string | undefined;
-	let gotData = false;
-	let usage: AiTokenUsage | undefined;
-
-	const assemble = () => {
-		const message: any = {};
-		if (reasoning) message.reasoning_content = reasoning;
-		if (content) message.content = content;
-		if (toolCalls.length) {
-			message.tool_calls = toolCalls.map(tc => ({ id: tc.id ?? '', type: 'function', function: tc.function }));
-		}
-		if (!gotData) return null; // 空响应体（如网关忽略 stream 参数）→ 降级
-		// usage 挂顶层，与非流式响应结构一致
-		return { choices: [{ message, finish_reason: finishReason ?? null }], ...(usage ? { usage } : {}) };
-	};
-
+	// SSE 逐行聚合（解析逻辑与 Node 直连通道共享同一聚合器）
+	const agg = createSseAggregator(onProgress);
 	const reader = resp.body.getReader();
 	const decoder = new TextDecoder();
-	let buf = '';
 	try {
 		for (;;) {
 			const { done, value } = await reader.read();
 			if (done) break;
-			buf += decoder.decode(value, { stream: true });
-			let nl: number;
-			while ((nl = buf.indexOf('\n')) >= 0) {
-				const line = buf.slice(0, nl).trimEnd();
-				buf = buf.slice(nl + 1);
-				if (!line.startsWith('data:')) continue;
-				const payload = line.slice(5).trim();
-				if (payload === '[DONE]') return assemble();
-				let chunk: any;
-				try {
-					chunk = JSON.parse(payload);
-				}
-				catch {
-					continue;
-				}
-				gotData = true;
-				// usage 通常只在最后一个 chunk 携带（OpenAI 需 stream_options，DeepSeek 默认返回）
-				const chunkUsage = readUsage(chunk.usage);
-				if (chunkUsage) usage = chunkUsage;
-				const choice = chunk.choices?.[0];
-				if (choice?.finish_reason) finishReason = choice.finish_reason;
-				const delta = choice?.delta;
-				if (typeof delta?.reasoning_content === 'string' && delta.reasoning_content) {
-					reasoning += delta.reasoning_content;
-					onProgress?.('thinking', reasoning.length);
-				}
-				if (typeof delta?.reasoning === 'string' && delta.reasoning) {
-					reasoning += delta.reasoning;
-					onProgress?.('thinking', reasoning.length);
-				}
-				if (typeof delta?.content === 'string' && delta.content) {
-					content += delta.content;
-					onProgress?.('generating', content.length);
-				}
-				if (Array.isArray(delta?.tool_calls)) {
-					for (const tc of delta.tool_calls) {
-						const i = tc.index ?? 0;
-						if (!toolCalls[i]) toolCalls[i] = { function: { name: '', arguments: '' } };
-						if (tc.id) toolCalls[i].id = tc.id;
-						if (typeof tc.function?.name === 'string') toolCalls[i].function.name += tc.function.name;
-						if (typeof tc.function?.arguments === 'string') toolCalls[i].function.arguments += tc.function.arguments;
-					}
-					onProgress?.('generating', toolCalls.reduce((n, tc) => n + tc.function.name.length + tc.function.arguments.length, 0));
-				}
-			}
+			if (agg.feedChunk(decoder.decode(value, { stream: true }))) return agg.assemble();
 		}
-		return assemble(); // 流读尽但无 [DONE] 的网关
+		return agg.assemble(); // 流读尽但无 [DONE] 的网关
 	}
 	catch (e: any) {
-		if (!gotData) return null; // 流建立前失败 → 降级
+		if (!agg.hasData()) return null; // 流建立前失败 → 降级
 		throw e; // 中途断流：交给上层修复 / 重试
 	}
 }
 
+/** 读取 Node 响应的完整错误体（限长防异常大响应） */
+function nodeReadBody(res: any): Promise<string> {
+	return new Promise((resolve) => {
+		let text = '';
+		res.setEncoding?.('utf8');
+		res.on('data', (c: string) => {
+			if (text.length < 65536) text += c;
+		});
+		res.on('end', () => resolve(text));
+		res.on('error', () => resolve(text));
+	});
+}
+
+/**
+ * Node 层 https/http 直连 SSE 流式：浏览器 fetch 被网关 CORS 拒绝时的兜底通道
+ * （requestUrl 非流式会丢掉实时预览）。桌面端 Obsidian 跑在 Electron 里可直接用
+ * Node 内置模块；移动端没有 / 直连失败时返回 null，由调用方继续降级 requestUrl。
+ */
+async function requestChatCompletionStreamedNode(endpoint: string, settings: DiagramsSettings, messages: Array<{ role: string; content: any }>, useTools: boolean, onProgress?: AiProgressFn, signal?: AbortSignal): Promise<any | null> {
+	// require 仅为桌面端可用；用 try 包住，移动端直接判不可用
+	let nodeRequire: ((m: string) => any) | undefined;
+	try {
+		nodeRequire = typeof require === 'function' ? require : undefined;
+	}
+	catch {
+		nodeRequire = undefined;
+	}
+	if (typeof nodeRequire !== 'function') return null;
+
+	let url: URL;
+	try {
+		url = new URL(`${endpoint}/chat/completions`);
+	}
+	catch {
+		return null; // 端点不是合法 URL
+	}
+	let mod: any;
+	try {
+		mod = url.protocol === 'http:' ? nodeRequire('http') : nodeRequire('https');
+	}
+	catch {
+		return null; // 移动端等环境无 Node 内置模块
+	}
+	if (!mod?.request) return null;
+
+	const doRequest = (includeUsage: boolean) => new Promise<any>((resolve, reject) => {
+		if (signal?.aborted) { reject(new Error(t('AI_CANCELLED'))); return; } // 已取消：不再发起直连
+		const req = mod.request({
+			hostname: url.hostname,
+			port: url.port || (url.protocol === 'http:' ? 80 : 443),
+			path: url.pathname + url.search,
+			method: 'POST',
+			headers: {
+				'Content-Type': 'application/json',
+				'Authorization': `Bearer ${settings.aiApiKey.trim()}`,
+				'Accept': 'text/event-stream',
+			},
+		}, resolve);
+		req.on('error', reject);
+		// 长时间无数据视为死连接（思考型模型的中途停顿远短于此）
+		req.setTimeout(300000, () => req.destroy(new Error('connection timed out')));
+		// 用户取消：掐断连接（触发 error，由上层按"已取消"处理）
+		const onAbort = () => req.destroy(new Error(t('AI_CANCELLED')));
+		signal?.addEventListener('abort', onAbort, { once: true });
+		req.write(buildChatPayload(settings, messages, useTools, true, includeUsage));
+		req.end();
+	});
+
+	// 与 fetch 路径一致：先带 stream_options(include_usage)，网关报 400 时去参重试一次；
+	// 已确认不认该参数的端点直接省掉带参探测
+	let usageProbeFailed = false;
+	for (const includeUsage of streamOptionsRejected.has(endpoint) ? [false] : [true, false]) {
+		let res: any;
+		try {
+			res = await doRequest(includeUsage);
+		}
+		catch {
+			// 用户取消：不降级（requestUrl 会重发一次请求）
+			if (signal?.aborted) throw new Error(t('AI_CANCELLED'));
+			return null; // 直连也失败（网络不通 / 超时 / 环境受限）→ 降级 requestUrl
+		}
+		const status = res.statusCode || 0;
+		if (status < 200 || status >= 300) {
+			const text = await nodeReadBody(res);
+			let errDetail = '';
+			try {
+				errDetail = JSON.parse(text)?.error?.message || text.slice(0, 200);
+			}
+			catch {
+				// 错误体不是 JSON 时忽略
+			}
+			if (status === 400 && includeUsage) {
+				usageProbeFailed = true;
+				continue; // 可能只是不认 stream_options
+			}
+			throw new Error(`HTTP ${status}${errDetail ? `: ${errDetail}` : ''}`);
+		}
+		if (usageProbeFailed) streamOptionsRejected.add(endpoint);
+
+		// SSE 逐行聚合（解析逻辑与 fetch 通道共享同一聚合器）
+		const agg = createSseAggregator(onProgress);
+		return await new Promise<any>((resolve, reject) => {
+			let settled = false;
+			const finish = (v: any) => {
+				if (settled) return;
+				settled = true;
+				resolve(v);
+			};
+			res.setEncoding?.('utf8');
+			res.on('data', (chunk: string) => {
+				if (settled) return;
+				if (agg.feedChunk(chunk)) {
+					finish(agg.assemble());
+					res.destroy?.(); // [DONE] 后主动断开，避免连接悬挂
+				}
+			});
+			res.on('end', () => finish(agg.assemble())); // 流读尽但无 [DONE] 的网关
+			res.on('error', (e: any) => {
+				if (settled) return;
+				if (!agg.hasData()) finish(null); // 流建立前失败 → 降级
+				else reject(e); // 中途断流：交给上层修复 / 重试
+			});
+		});
+	}
+	return null;
+}
+
 /**
  * 调 chat/completions 并统一处理网络 / HTTP 错误；useTools 控制是否携带 function calling 工具。
- * 优先 fetch 流式（可带 onProgress 进度回调），失败自动降级 requestUrl 非流式。
+ * 优先流式（浏览器 fetch → Node 层直连，可带 onProgress 实时预览），都不可用才降级 requestUrl 非流式。
+ * signal abort 时终止在途请求并抛"已取消"，且不再走任何降级重发。
  */
-async function requestChatCompletion(endpoint: string, settings: DiagramsSettings, messages: Array<{ role: string; content: any }>, useTools: boolean, onProgress?: AiProgressFn): Promise<any> {
+async function requestChatCompletion(endpoint: string, settings: DiagramsSettings, messages: Array<{ role: string; content: any }>, useTools: boolean, onProgress?: AiProgressFn, signal?: AbortSignal): Promise<any> {
 	let data: any;
 	try {
-		data = await requestChatCompletionStreamed(endpoint, settings, messages, useTools, onProgress);
+		data = await requestChatCompletionStreamed(endpoint, settings, messages, useTools, onProgress, signal);
 		if (data === null) {
+			if (signal?.aborted) throw new Error(t('AI_CANCELLED')); // 取消后不降级
 			// 降级：requestUrl 非流式（无进度回调）
 			const resp = await requestUrl({
 				url: `${endpoint}/chat/completions`,
@@ -716,6 +893,7 @@ async function requestChatCompletion(endpoint: string, settings: DiagramsSetting
 				body: buildChatPayload(settings, messages, useTools, false),
 				throw: false,
 			});
+			if (signal?.aborted) throw new Error(t('AI_CANCELLED')); // 期间被取消：丢弃迟到的结果
 			if (resp.status >= 400) {
 				let detail = '';
 				try {
@@ -730,6 +908,8 @@ async function requestChatCompletion(endpoint: string, settings: DiagramsSetting
 		}
 	}
 	catch (e: any) {
+		// 用户取消：原样抛"已取消"，不包装成"生成失败"
+		if (signal?.aborted) throw new Error(t('AI_CANCELLED'));
 		throw new Error(`${t('AI_GENERATE_FAILED')}: ${e?.message || e}`);
 	}
 	return data;
@@ -781,6 +961,111 @@ export async function inflateDiagramContent(fragment: string): Promise<string> {
 		}
 	}
 	return changed ? new XMLSerializer().serializeToString(doc) : fragment;
+}
+
+/**
+ * 从流式输出的半成品文本提取可预览的图表 XML（实时生成预览用）：
+ * 兼容 tool-call 参数流（提取 "xml" 字段的（可能未流完的）字符串值并反转义）
+ * 与纯文本流（剥 markdown 围栏），修补未闭合标签、补根 cell，
+ * 返回可直接 load 进 drawio 的完整 mxfile；尚无可渲染内容返回 null。
+ */
+export function extractPartialXml(streamText: string): string | null {
+	if (!streamText) return null;
+	// tool-call 参数流：值内嵌的引号被转义成 \"，裸 "xml" 只可能是 JSON 键
+	const key = /"xml"\s*:\s*"/.exec(streamText);
+	const raw = key ? unescapeJsonStringTail(streamText.slice(key.index + key[0].length)) : streamText;
+	const text = raw.replace(/```[a-z]*\n?/gi, '');
+	let start = text.indexOf('<mxfile');
+	const g = text.indexOf('<mxGraphModel');
+	if (g >= 0 && (start < 0 || g < start)) start = g;
+	if (start < 0) return null;
+	const fragment = closeOpenXmlTags(text.slice(start));
+	if (!fragment) return null;
+	const wrapped = fragment.startsWith('<mxGraphModel')
+		? `<mxfile><diagram>${fragment}</diagram></mxfile>`
+		: fragment;
+	const doc = new DOMParser().parseFromString(wrapped, 'text/xml');
+	if (doc.querySelector('parsererror')) return null;
+	const model = doc.querySelector('mxfile mxGraphModel') || doc.querySelector('mxGraphModel');
+	const root = model?.querySelector('root');
+	if (!model || !root) return null;
+	// 补根 cell（drawio 依赖 0/1 图层存在）
+	if (!root.querySelector('mxCell[id="0"]')) {
+		const c0 = doc.createElement('mxCell');
+		c0.setAttribute('id', '0');
+		root.prepend(c0);
+	}
+	if (!root.querySelector('mxCell[id="1"]')) {
+		const c1 = doc.createElement('mxCell');
+		c1.setAttribute('id', '1');
+		c1.setAttribute('parent', '0');
+		root.insertBefore(c1, root.children[1] || null);
+	}
+	// 只有根 cell 时不预览，避免闪一帧空画布
+	if (root.querySelectorAll('mxCell').length <= 2) return null;
+	return new XMLSerializer().serializeToString(doc);
+}
+
+/**
+ * 反转义 JSON 字符串值（流式截断场景）：值可能还没流完，
+ * 结尾截断在转义符或 \u 十六进制中间时丢弃残缺部分。
+ */
+function unescapeJsonStringTail(text: string): string {
+	let out = '';
+	for (let i = 0; i < text.length; i++) {
+		const ch = text[i];
+		if (ch !== '\\') { out += ch; continue; }
+		if (i === text.length - 1) break; // 截断在转义符处
+		const next = text[++i];
+		if (next === 'u') {
+			const hex = text.slice(i + 1, i + 5);
+			if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+				out += String.fromCharCode(parseInt(hex, 16));
+				i += 4;
+			}
+			else out += 'u';
+		}
+		else if (next === 'n') out += '\n';
+		else if (next === 't') out += '\t';
+		else if (next === 'r') out += '\r';
+		else out += next; // \" \\ \/ 等
+	}
+	return out;
+}
+
+/**
+ * 修补截断 XML：扫描开闭标签维护栈，
+ * 丢弃末尾没写完的半截标签（或根元素闭合后的说明文字），
+ * 按开标签逆序补齐闭合标签。返回 null 表示没有任何可识别的标签。
+ */
+function closeOpenXmlTags(fragment: string): string | null {
+	// 引号内的 > 不会截断标签匹配；drawio 属性值中的 <> 已转义，罕见裸写也能容忍
+	const re = /<(\/?)([a-zA-Z][\w.:-]*)((?:"[^"]*"|'[^']*'|[^>"'])*?)(\/?)>/g;
+	const stack: string[] = [];
+	let m: RegExpExecArray | null;
+	let lastEnd = 0;
+	while ((m = re.exec(fragment)) !== null) {
+		lastEnd = re.lastIndex;
+		if (m[4]) continue; // 自闭合
+		if (m[1]) {
+			const i = stack.lastIndexOf(m[2]);
+			if (i >= 0) stack.length = i;
+		}
+		else stack.push(m[2]);
+	}
+	if (lastEnd === 0 && stack.length === 0) return null;
+	let body = fragment;
+	const tail = fragment.slice(lastEnd);
+	if (stack.length === 0) {
+		// 已全部闭合：尾巴只可能是 XML 后的说明文字，整段丢弃
+		body = fragment.slice(0, lastEnd);
+	}
+	else {
+		const partial = tail.indexOf('<');
+		if (partial >= 0) body = fragment.slice(0, lastEnd + partial);
+	}
+	for (let i = stack.length - 1; i >= 0; i--) body += `</${stack[i]}>`;
+	return body;
 }
 
 /**

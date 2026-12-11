@@ -1,7 +1,8 @@
 import { App, MarkdownView, Modal, TFile, Vault, View, Notice, setIcon } from 'obsidian';
 import { t } from './lang/helpers';
 import { DiagramsEditor } from './diagramsEditor';
-import { AiChatMessage, AiProgressFn, buildHighlightOverlay, countDiagramPages, describeDiagramXml, diffChangedCellIds, formatTokenUsage, generateDiagramXml, HIGHLIGHT_STYLE, inflateDiagramContent, isAIConfigured, replaceFirstDiagramPage } from './ai';
+import { AiChatMessage, AiProgressFn, buildHighlightOverlay, countDiagramPages, describeDiagramXml, diffChangedCellIds, extractPartialXml, formatTokenUsage, generateDiagramXml, HIGHLIGHT_STYLE, inflateDiagramContent, isAIConfigured, replaceFirstDiagramPage } from './ai';
+import { layoutDiagramXml } from './elk-layout';
 import { RenameModal } from './rename';
 import { DiagramsSettings } from "./settings";
 import { HistoryEntry, loadHistory, refreshTempSnapshot, saveHistorySnapshot } from './diagram-history';
@@ -45,11 +46,15 @@ export class DiagramsEditorHost {
     // AI 对话面板状态
     private currentXml: string | null = null; // 画布最新 XML（初始数据 / AI 结果 / 手动编辑的 autosave 上报）
     private panelEl: HTMLElement | null = null;
+    // 用户拖拽设定的面板宽度（px）；收起时暂存、展开时恢复
+    private panelWidth = 0;
     private historyEl: HTMLElement | null = null;
     private promptInput: HTMLTextAreaElement | null = null;
     private sendBtn: HTMLButtonElement | null = null;
     // 多轮对话记忆（仅存用户指令与简短确认，不回传 XML，控制 token）
     private aiHistory: AiChatMessage[] = [];
+    // 进行中请求的取消句柄：非空即生成中（发送按钮此时切换为停止键）
+    private aiAbort: AbortController | null = null;
     private lastPrompt: string | null = null;
     // AI / 模板应用前的画布快照栈：reloadXml 会重置 drawio 的 undo 栈，靠这里实现"撤销"；
     // aiTurn 标记该快照是否来自 AI 一轮（撤销时需同步移除对话记忆）
@@ -67,6 +72,8 @@ export class DiagramsEditorHost {
     // 变更高亮：merge 合并高亮文档后的还原定时器；active 期间忽略携带高亮样式的 autosave 上报
     private highlightTimer: number | null = null;
     private highlightActive = false;
+    // 流式预览：AI 生成期间把半成品 XML 实时刷进画布；此期间的 autosave 上报是半成品，不写入 currentXml
+    private previewActive = false;
     // 个人模板库（P10）：模板 chip 容器与设置持久化回调
     private templateChipsEl: HTMLElement | null = null;
     private onSaveSettings: (() => Promise<void>) | null = null;
@@ -113,7 +120,9 @@ export class DiagramsEditorHost {
                 this.onExit();
                 return;
             }
-            this.xmlData = await this.vault.cachedRead(xmlFile);
+            // vault.read 返回字符串；cachedRead 运行时返回 ArrayBuffer（本地 obsidian.d.ts 声明有误），
+            // 直接当字符串用会让发给 drawio 的 xml 变成 "{}"
+            this.xmlData = await this.vault.read(xmlFile);
             this.currentXml = this.xmlData;
         }
 
@@ -124,6 +133,8 @@ export class DiagramsEditorHost {
             onXmlUpdate: (xml) => {
                 // 变更高亮期间画布 autosave 会带出 HIGHLIGHT_STYLE 临时样式，忽略之，避免污染 currentXml
                 if (this.highlightActive && xml.includes(HIGHLIGHT_STYLE)) return;
+                // 流式预览期间画布上的内容是半成品，不能当作文档状态
+                if (this.previewActive) return;
                 this.currentXml = xml;
             },
         });
@@ -140,11 +151,15 @@ export class DiagramsEditorHost {
 
     /** 卸载编辑器（解绑全局监听、销毁 iframe），由宿主在关闭时调用 */
     destroy() {
+        // 视图关闭时中止在途 AI 请求，避免孤儿请求回写已销毁的界面
+        this.aiAbort?.abort();
+        this.aiAbort = null;
         if (this.highlightTimer !== null) {
             window.clearTimeout(this.highlightTimer);
             this.highlightTimer = null;
         }
         this.highlightActive = false;
+        this.previewActive = false;
         this.editor?.stop();
         this.editor = null;
         this.container = null;
@@ -155,9 +170,16 @@ export class DiagramsEditorHost {
     private buildAiPanel(parent: HTMLElement) {
         const panel = parent.createDiv('diagrams-ai-panel');
 
-        // header：右侧操作区（图转文字 + 历史 + 折叠），贴面板最右
+        // header：右侧操作区（自动布局 + 图转文字 + 历史 + 折叠），贴面板最右
         const header = panel.createDiv('diagrams-ai-header');
         const headerActions = header.createDiv('diagrams-ai-header-actions');
+        // 自动布局按钮：AI 摆位不满意时手动触发 ELK 全图重排（可撤销）
+        const autoLayoutBtn = headerActions.createEl('button', {
+            cls: 'diagrams-ai-header-icon',
+            attr: { 'aria-label': t('AUTO_LAYOUT_BTN') }
+        });
+        setIcon(autoLayoutBtn, 'layout-grid');
+        autoLayoutBtn.onclick = () => { void this.runAutoLayout(); };
         // 图→文字按钮：把当前画布逆向生成 Markdown 说明
         const describeBtn = headerActions.createEl('button', {
             cls: 'diagrams-ai-header-icon',
@@ -204,11 +226,16 @@ export class DiagramsEditorHost {
             attr: { 'aria-label': `${t('AI_GENERATE')} (Enter)` }
         });
         setIcon(this.sendBtn, 'send');
-        this.sendBtn.onclick = () => { void this.handleAiSend(); };
+        // 生成中按钮变停止键：点击取消当前请求
+        this.sendBtn.onclick = () => {
+            if (this.aiAbort) { this.aiAbort.abort(); return; }
+            void this.handleAiSend();
+        };
         // Enter 发送（Ctrl/Cmd+Enter 同样生效），Shift+Enter 换行；isComposing 避开中文输入法组词确认
         this.promptInput.addEventListener('keydown', (evt) => {
             if (evt.key === 'Enter' && !evt.shiftKey && !evt.isComposing) {
                 evt.preventDefault();
+                if (this.aiAbort) return; // 生成中：Enter 不触发新一轮（按钮此时是停止键）
                 void this.handleAiSend();
             }
         });
@@ -270,6 +297,7 @@ export class DiagramsEditorHost {
             const applyWidth = () => {
                 rafId = 0;
                 if (pendingWidth < 0) return;
+                this.panelWidth = pendingWidth;
                 panel.style.width = `${pendingWidth}px`;
                 panel.style.flexBasis = `${pendingWidth}px`;
                 pendingWidth = -1;
@@ -307,6 +335,31 @@ export class DiagramsEditorHost {
         void refreshTempSnapshot(this.vault, this.pluginDir, this.xmlPath, this.currentXml, t('AI_HISTORY_BEFORE_RESTORE'));
         this.applyProgrammaticXml(entry.xml, this.currentXml, false);
         new Notice(t('AI_HISTORY_RESTORED'));
+    }
+
+    /** 手动触发 ELK 全图重排：重算所有节点坐标与连线走向（AI 摆位不满意时用，可撤销） */
+    async runAutoLayout() {
+        if (!this.currentXml || this.previewActive) return;
+        new Notice(t('AUTO_LAYOUT_RUNNING'));
+        const before = await inflateDiagramContent(this.currentXml!);
+        const laid = await layoutDiagramXml(before);
+        if (!laid) {
+            new Notice(t('AUTO_LAYOUT_SKIPPED'));
+            return;
+        }
+        this.applyProgrammaticXml(laid, this.currentXml, false);
+        // applyProgrammaticXml 撤掉了旧的"撤销/重试"按钮，这里在对话流里
+        // 追加一条完成状态并重建撤销入口（布局非 AI 轮，撤销不动对话记忆）
+        const statusEl = this.appendAiMessage(t('AUTO_LAYOUT_DONE'), 'status');
+        statusEl.addClass('ok');
+        const actions = statusEl.createDiv('diagrams-ai-actions');
+        const undoBtn = actions.createEl('button', {
+            cls: 'diagrams-ai-action-btn',
+            attr: { 'aria-label': t('AI_UNDO') }
+        });
+        setIcon(undoBtn, 'undo-2');
+        undoBtn.onclick = () => this.undoLastChange(statusEl);
+        this.lastStatusActions = actions;
     }
 
     /**
@@ -371,7 +424,13 @@ export class DiagramsEditorHost {
 
     private toggleAiPanel(show: boolean) {
         // 收起时面板塌缩为窄条而非整个隐藏，展开入口保持在右侧同一边缘
-        this.panelEl?.toggleClass('is-collapsed', !show);
+        const panel = this.panelEl;
+        if (!panel) return;
+        panel.toggleClass('is-collapsed', !show);
+        // 拖拽写入的内联 width/flex-basis 优先级高于折叠类名：收起时清掉让 32px 生效，
+        // 展开时恢复用户拖出来的宽度（未拖过则回退样式表默认值）
+        panel.style.width = show && this.panelWidth ? `${this.panelWidth}px` : '';
+        panel.style.flexBasis = panel.style.width;
     }
 
     private async handleAiSend() {
@@ -439,6 +498,82 @@ export class DiagramsEditorHost {
         };
     }
 
+    /**
+     * 流式实时预览控制器（AI 生成专用）：
+     * 状态行脉动指示；思考过程实时流入折叠块（summary 显示累计字数）；
+     * 生成阶段的半成品 XML 经 extractPartialXml 修补后节流刷进画布（图随生成逐渐长出来）。
+     * finish() 结束流式态并写回最终思考过程，返回值标记是否刷过预览（失败时调用方据此还原画布）。
+     */
+    private createStreamPreview(statusEl: HTMLElement): { onProgress: AiProgressFn, finish: (reasoning?: string) => boolean } {
+        statusEl.addClass('streaming');
+        let phase = '';
+        let statusAt = 0;
+        let previewAt = 0;
+        let lastPreviewXml = '';
+        let previewShown = false;
+        let reasoningBlock: HTMLElement | null = null;
+        let reasoningBody: HTMLElement | null = null;
+        let reasoningSummary: HTMLElement | null = null;
+        let reasoningAt = 0;
+        const fmtChars = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+
+        const onProgress: AiProgressFn = (p, chars, text) => {
+            const now = Date.now();
+            // 状态行：换阶段立即刷新，同阶段 150ms 节流
+            if (p !== phase || now - statusAt >= 150) {
+                phase = p;
+                statusAt = now;
+                statusEl.textContent = `${t(p === 'thinking' ? 'AI_THINKING' : 'AI_GENERATING')} (${fmtChars(chars)})`;
+            }
+            if (p === 'thinking') {
+                // 思考过程折叠块：首次到达时创建；正文与 summary 计数 300ms 节流刷新
+                if (!reasoningBlock && this.historyEl && statusEl.parentElement === this.historyEl) {
+                    reasoningBlock = this.buildReasoningBlock('', true);
+                    this.historyEl.insertBefore(reasoningBlock, statusEl);
+                    reasoningBody = reasoningBlock.querySelector<HTMLElement>('.diagrams-ai-reasoning-body');
+                    reasoningSummary = reasoningBlock.querySelector<HTMLElement>('summary');
+                }
+                if (reasoningBody && now - reasoningAt >= 300) {
+                    reasoningAt = now;
+                    reasoningBody.textContent = text;
+                    if (reasoningSummary) reasoningSummary.textContent = `${t('AI_REASONING')} (${fmtChars(chars)})`;
+                    if (reasoningBody.scrollHeight > reasoningBody.clientHeight) {
+                        reasoningBody.scrollTop = reasoningBody.scrollHeight;
+                    }
+                }
+            } else if (now - previewAt >= 500) {
+                // 半成品 XML 画布预览：500ms 节流；提取成功且内容有变化才刷
+                previewAt = now;
+                const partial = extractPartialXml(text);
+                if (partial && partial !== lastPreviewXml) {
+                    lastPreviewXml = partial;
+                    previewShown = true;
+                    this.previewActive = true;
+                    this.editor?.reloadXml(partial);
+                }
+            }
+        };
+
+        const finish = (reasoning?: string): boolean => {
+            statusEl.removeClass('streaming');
+            this.previewActive = false;
+            reasoningBlock?.removeClass('is-streaming');
+            if (reasoning && reasoning.trim()) {
+                if (reasoningBody) {
+                    // 流式已建块：写最终全文，summary 复位为静态标签
+                    reasoningBody.textContent = reasoning;
+                    if (reasoningSummary) reasoningSummary.textContent = t('AI_REASONING');
+                } else if (this.historyEl && statusEl.parentElement === this.historyEl) {
+                    // 非流式降级路径：无实时块，结束时一次性插入
+                    this.historyEl.insertBefore(this.buildReasoningBlock(reasoning), statusEl);
+                }
+            }
+            return previewShown;
+        };
+
+        return { onProgress, finish };
+    }
+
     /** 执行一轮 AI 生成：追加对话记录、调模型、应用结果并挂上撤销/重新生成按钮 */
     private async runAiGeneration(prompt: string) {
         const input = this.promptInput;
@@ -453,42 +588,66 @@ export class DiagramsEditorHost {
         this.lastPrompt = prompt;
         this.disableLastStatusActions();
         input.value = '';
-        sendBtn.disabled = true;
+        // 生成期间发送按钮切换为停止键（点击取消在途请求）
+        const ac = new AbortController();
+        this.aiAbort = ac;
+        setIcon(sendBtn, 'square');
+        sendBtn.setAttr('aria-label', t('AI_CANCEL'));
+        sendBtn.addClass('is-stopping');
         this.appendAiMessage(prompt, 'user');
         const statusEl = this.appendAiMessage(t('AI_GENERATING'), 'status');
+        // 流式实时预览：思考过程实时流入折叠块，半成品 XML 逐步刷上画布
+        const snapshotBefore = this.currentXml;
+        const stream = this.createStreamPreview(statusEl);
 
         try {
             // 画布已有内容时把当前 XML 一并交给 AI，实现"在现状上修改"；同时回传多轮历史
             const priorHistory = this.aiHistory.slice();
-            const snapshotBefore = this.currentXml;
-            const onProgress = this.makeProgressUpdater(statusEl);
-            const { xml, changedIds: editIds, reasoning, usage } = await generateDiagramXml(prompt, this.settings, snapshotBefore ?? undefined, priorHistory, this.pendingImage ?? undefined, onProgress);
+            const { xml, mode: aiMode, changedIds: editIds, reasoning, usage } = await generateDiagramXml(prompt, this.settings, snapshotBefore ?? undefined, priorHistory, this.pendingImage ?? undefined, stream.onProgress, ac.signal);
+            stream.finish(reasoning);
             // 发送成功后清掉附图（失败保留，便于直接重试）
             if (this.pendingImage) {
                 this.pendingImage = null;
                 this.renderImagePreview();
             }
+            // AI 按网格公式写的坐标原样上屏，不自动跑布局；
+            // 不满意可点面板头部「自动布局」按钮或命令面板手动重排
+            const finalXml = xml;
             // 增量编辑自带命中 cell；全量重画时对比前后快照算出变化集
-            const changedIds = editIds ?? await diffChangedCellIds(snapshotBefore, xml);
-            // 推理模型：在状态消息前插入可折叠的思考过程块
-            if (reasoning && this.historyEl && statusEl.parentElement === this.historyEl) {
-                this.historyEl.insertBefore(this.buildReasoningBlock(reasoning), statusEl);
-            }
-            this.applyProgrammaticXml(xml, snapshotBefore, true, changedIds, prompt);
+            const changedIds = editIds ?? await diffChangedCellIds(snapshotBefore, finalXml);
+            this.applyProgrammaticXml(finalXml, snapshotBefore, true, changedIds, prompt);
             // 生成成功才计入对话记忆（assistant 只存简短确认，不重复回传 XML）
             this.aiHistory.push({ role: 'user', content: prompt }, { role: 'assistant', content: 'Diagram updated accordingly.' });
             if (this.aiHistory.length > 10) this.aiHistory = this.aiHistory.slice(-10);
             const usageText = formatTokenUsage(usage);
-            statusEl.textContent = usageText ? `${t('AI_PANEL_APPLIED')} · ${usageText}` : t('AI_PANEL_APPLIED');
+            const appliedParts = [t('AI_PANEL_APPLIED')];
+            if (usageText) appliedParts.push(usageText);
+            statusEl.textContent = appliedParts.join(' · ');
             statusEl.addClass('ok');
             this.attachStatusActions(statusEl);
         }
         catch (e: any) {
-            statusEl.textContent = e?.message || String(e);
-            statusEl.addClass('err');
+            // 预览刷掉过画布：失败/取消时还原到生成前的内容，不留半成品
+            if (stream.finish()) {
+                this.currentXml = snapshotBefore;
+                this.editor?.reloadXml(snapshotBefore ?? BLANK_MXFILE);
+            }
+            if (ac.signal.aborted) {
+                // 用户取消：中性提示，不算错误（不进控制台错误日志）
+                statusEl.textContent = t('AI_CANCELLED');
+            } else {
+                // 个别网关抛出的错误对象没有可用 message（空串/空白），红条会渲染成纯色空块；
+                // 此处保证必显原因，同时落控制台完整日志便于定位
+                console.error('[diagrams-net] AI generation failed:', e);
+                statusEl.textContent = String(e?.message || e || '').trim() || t('AI_GENERATE_FAILED');
+                statusEl.addClass('err');
+            }
         }
         finally {
-            sendBtn.disabled = false;
+            this.aiAbort = null;
+            setIcon(sendBtn, 'send');
+            sendBtn.setAttr('aria-label', `${t('AI_GENERATE')} (Enter)`);
+            sendBtn.removeClass('is-stopping');
             input.focus();
         }
     }
@@ -504,14 +663,29 @@ export class DiagramsEditorHost {
             return;
         }
         this.disableLastStatusActions();
-        const statusEl = this.appendAiMessage(t('AI_DESCRIBING'), 'status');
+        // 状态文本放独立 span：流式正文块要追加在本消息内，状态刷新不能整段覆盖 textContent
+        const statusEl = this.appendAiMessage('', 'status');
+        const labelEl = statusEl.createSpan({ text: t('AI_DESCRIBING') });
+        statusEl.addClass('streaming');
+        // 正文边生成边显示：首次收到正文创建文本块，持续写入累计文本
+        let liveBody: HTMLElement | null = null;
+        const baseProgress = this.makeProgressUpdater(labelEl);
+        const onProgress: AiProgressFn = (phase, chars, text) => {
+            baseProgress(phase, chars, text);
+            if (phase === 'generating' && text) {
+                if (!liveBody) liveBody = statusEl.createDiv('diagrams-ai-desc-text');
+                liveBody.textContent = text;
+                this.historyEl?.scrollTo({ top: this.historyEl.scrollHeight });
+            }
+        };
         try {
-            const { text, usage } = await describeDiagramXml(this.currentXml, this.settings, this.makeProgressUpdater(statusEl));
+            const { text, usage } = await describeDiagramXml(this.currentXml, this.settings, onProgress);
             const usageText = formatTokenUsage(usage);
-            statusEl.textContent = usageText ? `${t('AI_DESCRIBE_DONE')} · ${usageText}` : t('AI_DESCRIBE_DONE');
+            statusEl.removeClass('streaming');
+            labelEl.textContent = usageText ? `${t('AI_DESCRIBE_DONE')} · ${usageText}` : t('AI_DESCRIBE_DONE');
             statusEl.addClass('ok');
-            // 说明正文：可选中复制的 Markdown 源文本块
-            const body = statusEl.createDiv('diagrams-ai-desc-text');
+            // 说明正文：流式已建的块写入最终全文；非流式降级路径结束时补建
+            const body = liveBody ?? statusEl.createDiv('diagrams-ai-desc-text');
             body.textContent = text;
             // 操作：复制 / 插入到打开本图的笔记（tab 模式无宿主编辑器时仅复制）
             const actions = statusEl.createDiv('diagrams-ai-actions');
@@ -533,7 +707,9 @@ export class DiagramsEditorHost {
             this.historyEl?.scrollTo({ top: this.historyEl.scrollHeight });
         }
         catch (e: any) {
-            statusEl.textContent = e?.message || String(e);
+            statusEl.removeClass('streaming');
+            console.error('[diagrams-net] AI describe failed:', e);
+            statusEl.textContent = String(e?.message || e || '').trim() || t('AI_GENERATE_FAILED');
             statusEl.addClass('err');
         }
     }
@@ -703,10 +879,11 @@ export class DiagramsEditorHost {
         return el;
     }
 
-    /** 推理模型的思考过程折叠块（<details>），默认收起 */
-    private buildReasoningBlock(reasoning: string): HTMLElement {
+    /** 推理模型的思考过程折叠块（<details>），默认收起；streaming 模式加脉动指示（思考实时流入中） */
+    private buildReasoningBlock(reasoning: string, streaming = false): HTMLElement {
         const details = document.createElement('details');
         details.className = 'diagrams-ai-reasoning';
+        if (streaming) details.addClass('is-streaming');
         const summary = document.createElement('summary');
         summary.textContent = t('AI_REASONING');
         details.appendChild(summary);
