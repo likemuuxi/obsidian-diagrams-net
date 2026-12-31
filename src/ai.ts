@@ -7,6 +7,8 @@
 import { requestUrl } from 'obsidian';
 import { t } from './lang/helpers';
 import { DiagramsSettings } from './settings';
+import { buildShapeGuide, buildTypeGuide } from './ai-guides';
+import { lintDiagramXml, LintFinding } from './geom-lint';
 
 const DEFAULT_AI_ENDPOINT = 'https://api.openai.com/v1';
 
@@ -40,6 +42,33 @@ const SYSTEM_PROMPT = [
 	'- Earlier conversation turns are context for iterative refinement; references like "again" or "same style" refer to them.',
 	'Before returning, self-check the XML: every edge source/target resolves to an existing vertex id, no duplicate ids, no self-loop edges, every vertex has width/height, every edge carries its <mxGeometry> child. Fix every issue you find before outputting.',
 ].join('\n');
+
+/** 回传模型的几何问题条数上限（防提示词膨胀，超出部分以"还有 N 个"带过） */
+const MAX_LINT_FINDINGS_REPORTED = 8;
+
+/**
+ * 对生成的 XML 跑几何 lint，命中可修复问题时返回回传模型的修复指令（null = 通过）。
+ * 只在还有修复轮次可用时调用；lint 自身异常不影响生成（返回 null）。
+ */
+function buildGeometryRepairMessage(xml: string): string | null {
+	let findings: LintFinding[];
+	try {
+		findings = lintDiagramXml(xml);
+	}
+	catch {
+		return null;
+	}
+	if (!findings.length) return null;
+	const lines = findings.slice(0, MAX_LINT_FINDINGS_REPORTED)
+		.map((f, i) => `${i + 1}. ${f.message} (fix: ${f.fix})`);
+	if (findings.length > MAX_LINT_FINDINGS_REPORTED) {
+		lines.push(`...and ${findings.length - MAX_LINT_FINDINGS_REPORTED} more; fix them all the same way.`);
+	}
+	return [
+		'A deterministic geometry checker found layout defects in your diagram. Fix ALL of them (move vertices, fix sizes, add or adjust edge waypoints <Array as="points">) and return the complete corrected <mxfile> XML. Raw XML only - no markdown fences, no explanations:',
+		...lines,
+	].join('\n');
+}
 
 export function isAIConfigured(settings: DiagramsSettings): boolean {
 	return !!settings.aiApiKey && settings.aiApiKey.trim().length > 0;
@@ -215,8 +244,15 @@ export async function generateDiagramXml(
 		}
 		: { role: 'user', content: textContent };
 
+	// 系统提示词 = 通用网格配方 + 按 prompt 识别的类型专用配方 + 命中的官方图标库
+	const systemContent = [
+		SYSTEM_PROMPT,
+		buildTypeGuide(userPrompt),
+		buildShapeGuide(userPrompt),
+	].filter(s => s && s.trim()).join('\n\n');
+
 	const messages: Array<{ role: string; content: any }> = [
-		{ role: 'system', content: SYSTEM_PROMPT },
+		{ role: 'system', content: systemContent },
 		...(history ?? [])
 			.filter(m => (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
 			.slice(-MAX_HISTORY_MESSAGES)
@@ -275,7 +311,17 @@ export async function generateDiagramXml(
 		// function calling 分支：优先处理 edit_diagram / display_diagram 工具调用
 		if (Array.isArray(message?.tool_calls) && message.tool_calls.length > 0) {
 			const applied = await applyToolCalls(message.tool_calls, plainExisting);
-			if (applied) return { ...applied, reasoning: lastReasoning, usage: totalUsage };
+			if (applied) {
+				// 全量重画结果过几何 lint：有问题且还有轮次时回传修复（增量编辑不查，小改动不动布局）
+				if (applied.mode === 'full' && attempt < MAX_REPAIR_ATTEMPTS) {
+					const geoFix = buildGeometryRepairMessage(applied.xml);
+					if (geoFix) {
+						messages.push({ role: 'user', content: geoFix });
+						continue;
+					}
+				}
+				return { ...applied, reasoning: lastReasoning, usage: totalUsage };
+			}
 			// 工具调用不可解析 / 未命中任何 cell：回传修复
 			messages.push({
 				role: 'user',
@@ -288,7 +334,18 @@ export async function generateDiagramXml(
 			throw new Error(`${t('AI_GENERATE_FAILED')}: ${t('AI_INVALID_RESPONSE')}`);
 		}
 		const xml = await extractAndFixXml(content);
-		if (xml) return { xml, mode: 'full', reasoning: lastReasoning, usage: totalUsage };
+		if (xml) {
+			// 结构校验通过后再过几何 lint：有问题且还有轮次时回传修复，最后一轮带瑕疵放行
+			const geoFix = attempt < MAX_REPAIR_ATTEMPTS ? buildGeometryRepairMessage(xml) : null;
+			if (geoFix) {
+				messages.push(
+					{ role: 'assistant', content },
+					{ role: 'user', content: geoFix }
+				);
+				continue;
+			}
+			return { xml, mode: 'full', reasoning: lastReasoning, usage: totalUsage };
+		}
 		// 校验闭环：把无效输出回传模型要求修复后重试（而非直接报错）
 		messages.push(
 			{ role: 'assistant', content },
